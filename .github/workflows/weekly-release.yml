@@ -2,8 +2,19 @@ name: Weekly IP Dataset Release
 
 on:
   schedule:
-    # Runs every Monday at 02:30 UTC (30 minutes after DGIP's 02:00 UTC weekly snapshot job)
-    - cron: "30 2 * * 1"
+    # Staggered Monday checks following DGIP's 02:00 UTC weekly snapshot build
+    - cron: "11 2,3,5,8,12,18 * * 1"
+    # Twice-daily catch-up checks Tue-Sun so delayed cron runs or mid-week rebuilds publish promptly
+    - cron: "23 3,15 * * 2-7"
+  repository_dispatch:
+    types:
+      - dgip-snapshot
+  push:
+    branches:
+      - main
+    paths:
+      - ".github/workflows/weekly-release.yml"
+      - "scripts/verify_snapshot.py"
   workflow_dispatch:
     inputs:
       dgip_api_url:
@@ -24,7 +35,7 @@ jobs:
   publish-snapshot:
     name: Fetch, Verify & Publish DGIP Snapshot
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 20
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       API_BASE_URL: ${{ inputs.dgip_api_url || vars.DGIP_API_URL || 'https://dgip.daviante.org' }}
@@ -33,117 +44,218 @@ jobs:
       - name: Checkout dgip-data
         uses: actions/checkout@v7
 
-      - name: Check latest snapshot on DGIP API
+      - name: Check pending snapshots on DGIP API
         id: check
         shell: bash
         run: |
           set -euo pipefail
           API="${API_BASE_URL%/}"
-          echo "Querying ${API}/v1/snapshots/latest ..."
-          curl -fsSL --retry 3 --retry-delay 5 "${API}/v1/snapshots/latest" -o /tmp/latest_snapshot.json
+          CURL_META_OPTS=(
+            --fail --silent --show-error --location
+            --connect-timeout 15 --max-time 60
+            --retry 4 --retry-delay 5 --retry-all-errors
+          )
 
-          VERSION="$(python3 -c 'import json; d=json.load(open("/tmp/latest_snapshot.json")); print(d["version"])')"
-          TITLE="$(python3 -c 'import json; d=json.load(open("/tmp/latest_snapshot.json")); print(d["release_title"])')"
+          echo "Querying ${API}/v1/snapshots ..."
+          if curl "${CURL_META_OPTS[@]}" "${API}/v1/snapshots" -o /tmp/snapshots_list.json \
+            && jq -e '.snapshots | type == "array" and length > 0' /tmp/snapshots_list.json >/dev/null 2>&1; then
+            NEWEST_VERSION="$(jq -r '(.active_version // .snapshots[0].version) // empty' /tmp/snapshots_list.json)"
+          else
+            echo "Falling back to ${API}/v1/snapshots/latest ..."
+            curl "${CURL_META_OPTS[@]}" "${API}/v1/snapshots/latest" -o /tmp/latest_snapshot.json
+            NEWEST_VERSION="$(jq -r '.version // empty' /tmp/latest_snapshot.json)"
+            jq '{active_version: .version, snapshots: [{version: .version, created_at: (.created_at // "")}]}' \
+              /tmp/latest_snapshot.json > /tmp/snapshots_list.json
+          fi
 
-          if [[ ! "${VERSION}" =~ ^v[0-9]{4}\.W[0-9]{2}(\.[0-9]+)?$ ]]; then
-            echo "::error::Unexpected snapshot version format: ${VERSION}"
+          if [[ ! "${NEWEST_VERSION}" =~ ^v[0-9]{4}\.W[0-9]{2}(\.[0-9]+)?$ ]]; then
+            echo "::error::Unexpected snapshot version format: ${NEWEST_VERSION}"
             exit 1
           fi
 
-          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
-          echo "title=${TITLE}" >> "${GITHUB_OUTPUT}"
+          echo "Fetching existing releases in ${GITHUB_REPOSITORY} ..."
+          gh api --paginate "/repos/${GITHUB_REPOSITORY}/releases?per_page=100" \
+            | jq -s 'add // []' > /tmp/gh_releases.json
 
-          if gh release view "${VERSION}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
-            echo "Release ${VERSION} already exists in ${GITHUB_REPOSITORY}; skipping."
-            echo "already_published=true" >> "${GITHUB_OUTPUT}"
+          jq -r \
+            --slurpfile rels /tmp/gh_releases.json '
+              ($rels[0] | map(select(.draft == false) | .tag_name)) as $published
+              | [
+                  .snapshots[]
+                  | select(.version | test("^v[0-9]{4}\\.W[0-9]{2}(\\.[0-9]+)?$"))
+                  | select((.version as $v | ($published | index($v))) == null)
+                ]
+              | sort_by(.created_at, .version)
+              | .[].version
+            ' /tmp/snapshots_list.json > /tmp/pending_versions.txt
+
+          mapfile -t PENDING < <(grep -v '^[[:space:]]*$' /tmp/pending_versions.txt || true)
+          echo "newest_version=${NEWEST_VERSION}" >> "${GITHUB_OUTPUT}"
+
+          if (( ${#PENDING[@]} == 0 )); then
+            echo "All snapshots (latest: ${NEWEST_VERSION}) already published in ${GITHUB_REPOSITORY}; skipping."
+            echo "has_pending=false" >> "${GITHUB_OUTPUT}"
           else
-            echo "New snapshot ${VERSION} ready for publication."
-            echo "already_published=false" >> "${GITHUB_OUTPUT}"
+            echo "Found ${#PENDING[@]} unpublished snapshot(s): ${PENDING[*]}"
+            echo "has_pending=true" >> "${GITHUB_OUTPUT}"
           fi
 
       - name: Download and verify snapshot artifacts
-        if: steps.check.outputs.already_published == 'false'
+        id: verify
+        if: steps.check.outputs.has_pending == 'true'
         shell: bash
         run: |
           set -euo pipefail
           API="${API_BASE_URL%/}"
-          VER="${{ steps.check.outputs.version }}"
-          OUT_DIR="${RUNNER_TEMP}/release-assets"
-          mkdir -p "${OUT_DIR}"
+          CURL_META_OPTS=(
+            --fail --silent --show-error --location
+            --connect-timeout 15 --max-time 60
+            --retry 4 --retry-delay 5 --retry-all-errors
+          )
+          CURL_ASSET_OPTS=(
+            --fail --silent --show-error --location
+            --connect-timeout 15 --max-time 180
+            --retry 4 --retry-delay 5 --retry-all-errors
+          )
 
-          python3 - <<'PY' "/tmp/latest_snapshot.json" "${OUT_DIR}/RELEASE_NOTES.md" "${OUT_DIR}/ASSET_PATHS.txt"
-          import json, sys
-          meta = json.load(open(sys.argv[1], encoding="utf-8"))
-          open(sys.argv[2], "w", encoding="utf-8").write(meta["release_notes_md"])
-          paths = [
-              meta["bundle_download_path"],
-              meta["sha256sums_download_path"],
-              f"/v1/snapshots/{meta['version']}/files/manifest.json",
-          ]
-          for f in meta["files"]:
-              paths.append(f["download_path"])
-          seen = set()
-          with open(sys.argv[3], "w", encoding="utf-8") as fh:
-              for p in paths:
-                  if p not in seen:
-                      seen.add(p)
-                      fh.write(p + "\n")
-          PY
+          prepare_snapshot() {
+            local ver="$1"
+            local snap_dir="${RUNNER_TEMP}/release-assets/${ver}"
+            local asset_dir="${snap_dir}/assets"
+            rm -rf "${snap_dir}"
+            mkdir -p "${asset_dir}"
 
-          while IFS= read -r rel_path; do
-            fname="$(basename "${rel_path}")"
-            echo "Downloading ${fname} ..."
-            curl -fsSL --retry 3 --retry-delay 5 "${API}${rel_path}" -o "${OUT_DIR}/${fname}"
-          done < "${OUT_DIR}/ASSET_PATHS.txt"
+            local detail_json="${snap_dir}/detail.json"
+            curl "${CURL_META_OPTS[@]}" "${API}/v1/snapshots/${ver}" -o "${detail_json}" || return 1
 
-          rm -f "${OUT_DIR}/ASSET_PATHS.txt"
-          python3 scripts/verify_snapshot.py --dir "${OUT_DIR}" --require-all
+            local title
+            title="$(jq -r '.release_title // empty' "${detail_json}")" || return 1
+            [[ -z "${title}" ]] && title="${ver}"
+            printf '%s\n' "${title}" > "${snap_dir}/TITLE.txt"
+            jq -r '.release_notes_md' "${detail_json}" > "${snap_dir}/RELEASE_NOTES.md" || return 1
+
+            jq -r '
+              [
+                .bundle_download_path,
+                .sha256sums_download_path,
+                ("/v1/snapshots/" + .version + "/files/manifest.json"),
+                (.files[].download_path)
+              ] | unique | .[]
+            ' "${detail_json}" > "${snap_dir}/ASSET_PATHS.txt" || return 1
+
+            local asset_paths=()
+            mapfile -t asset_paths < <(grep -v '^[[:space:]]*$' "${snap_dir}/ASSET_PATHS.txt" || true)
+            local rel_path fname
+            for rel_path in "${asset_paths[@]}"; do
+              [[ -z "${rel_path}" ]] && continue
+              fname="$(basename "${rel_path}")"
+              echo "[${ver}] Downloading ${fname} ..."
+              curl "${CURL_ASSET_OPTS[@]}" "${API}${rel_path}" -o "${asset_dir}/${fname}" || return 1
+            done
+            rm -f "${snap_dir}/ASSET_PATHS.txt" "${detail_json}"
+
+            python3 scripts/verify_snapshot.py --dir "${asset_dir}" --require-all || return 1
+            return 0
+          }
+
+          : > /tmp/verified_versions.txt
+          VERIFIED=()
+          FAILED=()
+          mapfile -t PENDING < <(grep -v '^[[:space:]]*$' /tmp/pending_versions.txt || true)
+          for ver in "${PENDING[@]}"; do
+            [[ -z "${ver}" ]] && continue
+            echo "=== Preparing snapshot ${ver} ==="
+            if prepare_snapshot "${ver}"; then
+              printf '%s\n' "${ver}" >> /tmp/verified_versions.txt
+              VERIFIED+=("${ver}")
+            else
+              rm -rf "${RUNNER_TEMP}/release-assets/${ver}"
+              FAILED+=("${ver}")
+              echo "::warning::[${ver}] Failed to prepare snapshot; continuing with remaining snapshots."
+            fi
+          done
+
+          if (( ${#VERIFIED[@]} == 0 )); then
+            echo "::error::Failed to download/verify pending snapshot(s): ${FAILED[*]}"
+            exit 1
+          fi
+
+          echo "Verified ${#VERIFIED[@]} snapshot(s) ready to publish: ${VERIFIED[*]}"
+          echo "has_verified=true" >> "${GITHUB_OUTPUT}"
 
       - name: Generate keyless OIDC build provenance attestation
-        if: steps.check.outputs.already_published == 'false'
+        if: steps.verify.outputs.has_verified == 'true'
         uses: actions/attest-build-provenance@v4
         with:
           subject-path: |
-            ${{ runner.temp }}/release-assets/bundle.tar.gz
-            ${{ runner.temp }}/release-assets/*.csv.gz
-            ${{ runner.temp }}/release-assets/*.mmdb
-            ${{ runner.temp }}/release-assets/manifest.json
-            ${{ runner.temp }}/release-assets/SHA256SUMS.txt
+            ${{ runner.temp }}/release-assets/*/assets/bundle.tar.gz
+            ${{ runner.temp }}/release-assets/*/assets/*.csv.gz
+            ${{ runner.temp }}/release-assets/*/assets/*.mmdb
+            ${{ runner.temp }}/release-assets/*/assets/manifest.json
+            ${{ runner.temp }}/release-assets/*/assets/SHA256SUMS.txt
 
       - name: Mint mr-vegapunk GitHub App token
-        if: steps.check.outputs.already_published == 'false'
+        if: steps.verify.outputs.has_verified == 'true'
         id: vegapunk
+        continue-on-error: true
         uses: actions/create-github-app-token@v3
         with:
           client-id: ${{ vars.VEGAPUNK_CLIENT_ID || 'Iv23li4BXFvpVa86toEJ' }}
           private-key: ${{ secrets.VEGAPUNK_PRIVATE_KEY }}
           permission-contents: write
 
-      - name: Publish GitHub Release as mr-vegapunk
-        if: steps.check.outputs.already_published == 'false'
+      - name: Publish GitHub Release
+        if: steps.verify.outputs.has_verified == 'true'
         env:
-          GH_TOKEN: ${{ steps.vegapunk.outputs.token }}
+          GH_TOKEN: ${{ steps.vegapunk.outputs.token || secrets.GITHUB_TOKEN }}
         shell: bash
         run: |
           set -euo pipefail
-          VER="${{ steps.check.outputs.version }}"
-          TITLE="${{ steps.check.outputs.title }}"
-          OUT_DIR="${RUNNER_TEMP}/release-assets"
-          NOTES_FILE="${OUT_DIR}/RELEASE_NOTES.md"
+          NEWEST_VER="${{ steps.check.outputs.newest_version }}"
+          CURRENT_LATEST="$(gh release view --repo "${GITHUB_REPOSITORY}" --json tagName -q '.tagName' 2>/dev/null || true)"
 
-          # Create as draft first, upload all verified assets, then publish atomically
-          gh release create "${VER}" \
-            "${OUT_DIR}/bundle.tar.gz" \
-            "${OUT_DIR}"/*.csv.gz \
-            "${OUT_DIR}"/*.mmdb \
-            "${OUT_DIR}/manifest.json" \
-            "${OUT_DIR}/SHA256SUMS.txt" \
-            --repo "${GITHUB_REPOSITORY}" \
-            --title "${TITLE}" \
-            --notes-file "${NOTES_FILE}" \
-            --draft
+          mapfile -t VERIFIED < <(grep -v '^[[:space:]]*$' /tmp/verified_versions.txt || true)
+          for ver in "${VERIFIED[@]}"; do
+            [[ -z "${ver}" ]] && continue
+            SNAP_DIR="${RUNNER_TEMP}/release-assets/${ver}"
+            ASSET_DIR="${SNAP_DIR}/assets"
+            TITLE="$(head -n 1 "${SNAP_DIR}/TITLE.txt")"
+            NOTES_FILE="${SNAP_DIR}/RELEASE_NOTES.md"
 
-          gh release edit "${VER}" \
-            --repo "${GITHUB_REPOSITORY}" \
-            --draft=false \
-            --latest
+            EXISTING_DRAFT="$(gh release view "${ver}" --repo "${GITHUB_REPOSITORY}" --json isDraft -q '.isDraft' 2>/dev/null || true)"
+            if [[ "${EXISTING_DRAFT}" == "false" ]]; then
+              echo "Release ${ver} was already published concurrently; skipping."
+              rm -rf "${SNAP_DIR}"
+              continue
+            elif [[ "${EXISTING_DRAFT}" == "true" ]]; then
+              echo "Removing incomplete draft release for ${ver} before re-uploading ..."
+              gh release delete "${ver}" --repo "${GITHUB_REPOSITORY}" --yes --cleanup-tag < /dev/null || true
+            fi
+
+            echo "Publishing snapshot release ${ver} ..."
+            gh release create "${ver}" \
+              "${ASSET_DIR}/bundle.tar.gz" \
+              "${ASSET_DIR}"/*.csv.gz \
+              "${ASSET_DIR}"/*.mmdb \
+              "${ASSET_DIR}/manifest.json" \
+              "${ASSET_DIR}/SHA256SUMS.txt" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --title "${TITLE}" \
+              --notes-file "${NOTES_FILE}" \
+              --draft < /dev/null
+
+            if [[ "${ver}" == "${NEWEST_VER}" || -z "${CURRENT_LATEST}" || "${ver}" > "${CURRENT_LATEST}" ]]; then
+              gh release edit "${ver}" \
+                --repo "${GITHUB_REPOSITORY}" \
+                --draft=false \
+                --latest < /dev/null
+              CURRENT_LATEST="${ver}"
+            else
+              gh release edit "${ver}" \
+                --repo "${GITHUB_REPOSITORY}" \
+                --draft=false \
+                --latest=false < /dev/null
+            fi
+
+            rm -rf "${SNAP_DIR}"
+          done

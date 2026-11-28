@@ -22,7 +22,7 @@ Application source code for the self-hosted lookup and synchronization service l
 ## Versioning & Release Schedule
 
 - **Version Tag**: `vYYYY.Www` using ISO-8601 week numbering (for example `v2026.W45`; same-week rebuilds append `.1`, `.2`).
-- **Schedule**: Evaluated weekly on Mondays at `02:30 UTC` via [`.github/workflows/weekly-release.yml`](./.github/workflows/weekly-release.yml) against `https://dgip.daviante.org` and published by `mr-vegapunk[bot]`. A new GitHub Release is published only when upstream registry data has changed since the previous release.
+- **Schedule**: Snapshots are compiled weekly on Mondays at `02:00 UTC` on `https://dgip.daviante.org` and published by `mr-vegapunk[bot]` via [`.github/workflows/weekly-release.yml`](./.github/workflows/weekly-release.yml) (triggered immediately via `repository_dispatch` and backed by staggered Monday and daily catch-up checks). A new GitHub Release is published only when upstream registry data has changed since the previous release.
 
 ---
 
