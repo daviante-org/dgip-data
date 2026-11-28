@@ -5,7 +5,7 @@ on:
     # Staggered Monday checks following DGIP's 02:00 UTC weekly snapshot build
     - cron: "11 2,3,5,8,12,18 * * 1"
     # Twice-daily catch-up checks Tue-Sun so delayed cron runs or mid-week rebuilds publish promptly
-    - cron: "23 3,15 * * 2-7"
+    - cron: "23 3,15 * * 0,2-6"
   repository_dispatch:
     types:
       - dgip-snapshot
